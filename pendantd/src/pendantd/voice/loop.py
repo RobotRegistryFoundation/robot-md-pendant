@@ -42,6 +42,7 @@ class VoiceLoop:
         wake_window_seconds: float = 1.5,
         wake_step_seconds: float = 0.5,
         sample_rate: int = 16000,
+        is_estopped: Callable[[], bool] | None = None,
     ) -> None:
         self._router = router
         self._wake = wake
@@ -49,6 +50,7 @@ class VoiceLoop:
         self._whisper = whisper
         self._agent = agent
         self._piper = piper
+        self._is_estopped = is_estopped
         self._sr = sample_rate
         self._win_bytes = int(wake_window_seconds * sample_rate * 2)
         self._step_bytes = int(wake_step_seconds * sample_rate * 2)
@@ -166,6 +168,9 @@ class VoiceLoop:
 
     async def _handle_utterance(self) -> None:
         """Capture, transcribe, query, speak. Cancellable on _stop."""
+        if self._is_estopped is not None and self._is_estopped():
+            log.warning("VoiceLoop: refusing utterance while software e-stop is latched")
+            return
         utt = bytearray()
         done = asyncio.Event()
         ep = self._make_endpoint(done.set)
@@ -184,6 +189,9 @@ class VoiceLoop:
         if transcript is None:
             return
         self.last_utterance = transcript
+        if self._is_estopped is not None and self._is_estopped():
+            log.warning("VoiceLoop: software e-stop latched during capture; refusing agent query")
+            return
         # Agent query (race against stop)
         reply = await self._race_with_stop(self._agent.query(transcript))
         if reply is None:
