@@ -15,12 +15,11 @@ from .watchdog import Watchdog
 
 log = logging.getLogger(__name__)
 
-# The MCP tool names the pendant would need for a real stop. Neither is
-# registered by robot-md-mcp today (it registers validate/render/doctor_summary),
-# so the pendant asks the server what it has before calling anything: a client
-# must never call a tool the server does not register, and must never report a
-# stop it did not get. When the gateway exposes arm.estop through robot-md-mcp
-# these names light up with no further change here.
+# The MCP tool names for the pendant's best-effort software boundary stop
+# (routed through robot-md-gateway by `robot-md mcp` from robot-md>=2.0.1).
+# SAFETY: this is a SOFTWARE boundary stop, NEVER an ISO 13850 hardware E-stop.
+# The pendant checks tools/list before calling anything: a client must never
+# call an unregistered tool, and must never report a stop it did not confirm.
 STOP_TOOL = "estop"
 STOP_CLEAR_TOOL = "estop_clear"
 
@@ -38,6 +37,10 @@ class Server:
         self._tool_names: Optional[set[str]] = None
         self.on_pendant_connect: Optional[Callable[[], None]] = None
         self.on_pendant_disconnect: Optional[Callable[[], None]] = None
+
+    def is_any_estopped(self) -> bool:
+        """True if any pendant session is currently software-estopped."""
+        return any(s.estopped for s in self.sessions.values())
 
     @contextlib.asynccontextmanager
     async def run(self) -> AsyncIterator[str]:
@@ -87,10 +90,15 @@ class Server:
             try: self.on_pendant_connect()
             except Exception: pass
 
-        def _mark_estopped() -> None:
+        def _on_watchdog_lost() -> None:
+            # Best-effort software boundary stop on heartbeat loss — NOT an
+            # ISO 13850 hardware E-stop. Latch immediately so no command can
+            # slip through while the MCP stop call is in flight, then invoke
+            # the MCP stop tool asynchronously.
             session.estopped = True
+            self._launch(tasks, self._handle_watchdog_lost(ws, session))
 
-        wd = Watchdog(timeout_ms=300, on_lost=_mark_estopped)
+        wd = Watchdog(timeout_ms=300, on_lost=_on_watchdog_lost)
         await wd.start()
         poll_task = asyncio.create_task(self._poll_robot_status(ws, session))
         from .voice.buffer import AudioBuffer
@@ -113,14 +121,20 @@ class Server:
                 if msg.get("type") == "voice_state":
                     state = msg.get("state")
                     if state == "recording":
+                        if session.estopped:
+                            await self._send_estopped_error(ws, "voice commands")
+                            continue
                         recording = True
                     elif state == "idle" and recording:
                         recording = False
                         data = buf.drain()
+                        if session.estopped:
+                            await self._send_estopped_error(ws, "voice commands")
+                            continue
                         if data and self._whisper is not None:
                             try:
                                 text = await self._whisper.transcribe(data)
-                                if text.strip():
+                                if text.strip() and not session.estopped:
                                     self._launch(tasks, self._run_prompt(ws, session, text))
                             except Exception:
                                 pass
@@ -169,6 +183,9 @@ class Server:
         elif t == "button_press":
             await self._handle_button(ws, session, msg, tasks)
         elif t == "chat_prompt":
+            if session.estopped:
+                await self._send_estopped_error(ws, "chat prompts")
+                return
             self._launch(tasks, self._run_prompt(ws, session, msg.get("text", "")))
         elif t == "soft_stop":
             await self._handle_soft_stop(ws, session)
@@ -240,6 +257,50 @@ class Server:
             return False, "tool_reported_error"
         return True, "ok"
 
+    async def _send_estopped_error(self, ws, action: str) -> None:
+        """Report refusal when the session's software stop latch is active."""
+        try:
+            await ws.send(json.dumps({
+                "v": 1,
+                "type": "error",
+                "code": "estopped",
+                "message": (
+                    f"{action} refused while software e-stop is latched; "
+                    "send stop_clear with confirm:true to resume"
+                ),
+            }))
+        except Exception:
+            pass
+
+    async def _handle_watchdog_lost(self, ws, session: Session) -> None:
+        """Best-effort software boundary stop when the pendant heartbeat expires.
+
+        SAFETY: software boundary stop only, NOT an ISO 13850 hardware E-stop.
+        `session.estopped` is already latched True before this coroutine runs so
+        no button/chat/voice action can slip through while MCP responds.
+        """
+        confirmed, reason = await self._call_stop_tool(STOP_TOOL)
+        if confirmed:
+            session.stop_confirmed = True
+            payload = {
+                "v": 1, "type": "status", "robot_status": session.robot_status,
+                "estopped": True, "stop": "stopped", "reason": "heartbeat_timeout",
+            }
+        else:
+            log.warning(
+                "watchdog heartbeat timeout for pendant %s: software stop not confirmed (%s)",
+                session.pendant_id, reason,
+            )
+            payload = {
+                "v": 1, "type": "status", "robot_status": session.robot_status,
+                "estopped": True, "stop": "stop_not_confirmed", "reason": reason,
+            }
+        try:
+            await ws.send(json.dumps(payload))
+        except Exception:
+            # Pendant socket may already be dead — latch and MCP stop still stand.
+            pass
+
     async def _handle_soft_stop(self, ws, session: Session) -> None:
         """Report the stop that happened, not the stop that was asked for.
 
@@ -300,6 +361,9 @@ class Server:
         }))
 
     async def _handle_button(self, ws, session: Session, msg: dict, tasks: set) -> None:
+        if session.estopped:
+            await self._send_estopped_error(ws, "button press")
+            return
         try:
             idx = int(msg["id"])
         except (KeyError, ValueError, TypeError):
@@ -332,6 +396,9 @@ class Server:
 
     async def _run_prompt(self, ws, session, prompt: str):
         from .agent import ToolCallEvent, MessageEvent
+        if session.estopped:
+            await self._send_estopped_error(ws, "prompt")
+            return
         if not self._agent_factory:
             return
         agent = self._agent_factory(session.pendant_id)

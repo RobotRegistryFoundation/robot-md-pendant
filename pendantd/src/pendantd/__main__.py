@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import secrets
+import shlex
 import stat
 from dataclasses import asdict
 from pathlib import Path
@@ -200,6 +201,20 @@ def _build_control_handlers(router: AudioRouter, voice_loop: VoiceLoop, cfg_path
     }
 
 
+def _mcp_command(robot_md_path: str) -> list[str]:
+    """Return the argv used to launch the robot-md MCP server.
+
+    Defaults to `robot-md mcp <robot_md_path>` (Python CLI from robot-md>=2.0.1,
+    which routes motion and software `estop` through robot-md-gateway). The
+    legacy `npx robot-md-mcp@0.5.0` Node server did not expose `estop`.
+    Override with `PENDANTD_MCP_CMD` if a deployment wraps the launcher.
+    """
+    override = os.environ.get("PENDANTD_MCP_CMD", "").strip()
+    if override:
+        return [*shlex.split(override), robot_md_path]
+    return ["robot-md", "mcp", robot_md_path]
+
+
 async def async_main(args: argparse.Namespace | None = None) -> int:
     args = args if args is not None else parse_args([])
     cfg_dir = Path(os.environ.get("PENDANTD_CONFIG", str(Path.home() / ".config" / "robot-md-pendant")))
@@ -227,8 +242,8 @@ async def async_main(args: argparse.Namespace | None = None) -> int:
         cfg = None
 
     buttons = load_buttons(cfg_dir / "buttons.yaml")
-    # npx resolves an unpinned name to whatever is latest at launch: pin it.
-    mcp = MCPBridge(command=["npx", "--yes", "robot-md-mcp@0.5.0", "--robot", robot_md_path])
+    mcp_argv = _mcp_command(robot_md_path)
+    mcp = MCPBridge(command=mcp_argv)
     await mcp.start()
     try:
         host = args.host or (LAN_HOST if args.serve_lan else DEFAULT_HOST)
@@ -299,8 +314,7 @@ async def async_main(args: argparse.Namespace | None = None) -> int:
                     f"The robot is described in {robot_md_path}."
                 ),
                 mcp_servers={
-                    # the npx launch is pinned to an exact version, never "latest"
-                    "robot-md": {"type": "stdio", "command": "npx", "args": ["--yes", "robot-md-mcp@0.5.0", "--robot", robot_md_path]},
+                    "robot-md": {"type": "stdio", "command": mcp_argv[0], "args": mcp_argv[1:]},
                 },
                 # A voice turn may read the manifest and nothing else: no shell, no
                 # filesystem, no network. Anything the agent is allowed to reach has
@@ -320,6 +334,7 @@ async def async_main(args: argparse.Namespace | None = None) -> int:
                 whisper=whisper,
                 agent=agent,
                 piper=piper,
+                is_estopped=server.is_any_estopped,
             )
 
             def _on_voice_cfg_change(new_cfg: dict) -> None:

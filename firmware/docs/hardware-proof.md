@@ -48,7 +48,7 @@ The Waveshare board's CH343 USB-UART bridge does **not** wire DTR/RTS to the C6'
   - [ ] Claude's reply plays audibly through the onboard speaker
 
 - [ ] **Soft-stop**:
-  - [ ] Tap STOP → `[STOPPED]` banner paints **immediately** (before any network roundtrip)
+  - [ ] Tap STOP → `[STOPPED]` banner paints only once `pendantd` confirms `stop: "stopped"` (never optimistically before confirmation; unconfirmed stop shows an explicit unconfirmed warning)
   - [ ] Pi-side MCP `estop` fires; pendantd logs confirm
 
 - [ ] **Heartbeat + reconnect**:
